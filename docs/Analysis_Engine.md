@@ -51,6 +51,27 @@
 값은 `"!"`입니다. `boardText`는 기존 GTP `showboard` 텍스트 형식을 유지합니다.
 `board.stones`에는 죽음 판정이 없습니다.
 
+## 사람 모델 정책 일괄 조회: `human_policy`
+
+분석 엔진에 `action: "human_policy"`를 보내면 선택한 턴마다 여러 humanSL 프로필의
+사람 모델 정책값을 탐색 없이 계산합니다. 위치·규칙·`analyzeTurns`·`priority`·
+`overrideSettings`는 일반 분석 요청과 같은 방식으로 지정하고, 프로필은
+`humanSLProfiles`에 1개 이상 64개 이하의 서로 다른 이름으로 지정합니다. 한 국면의
+프로필 행은 신경망 평가기에 함께 들어가므로 같은 배치에 모일 수 있습니다.
+
+```json
+{"id":"q1","action":"human_policy","boardXSize":19,"boardYSize":19,"rules":"korean","komi":6.5,"moves":[["B","Q16"],["W","D4"]],"analyzeTurns":[0,1],"humanSLProfiles":["rank_20k","rank_9d"],"overrideSettings":{"ignorePreRootHistory":false}}
+```
+
+턴마다 `id`, `action`, `turnNumber`, `isDuringSearch`(`false`), `nextPlayer`,
+`humanSLProfiles`(요청 순서), `humanPolicies`를 받습니다. `humanPolicies[i]`는
+`humanSLProfiles[i]`의 정책값이고 일반 분석 `humanPolicy`와 같은 형식(길이
+`x*y+1`, 마지막 pass, 둘 수 없는 자리 `-1`)입니다. 같은 국면·프로필의 값은
+Hybrid 엔진(`-model` + `-human-model`)의 `humanPolicy`, 사람 모델을 주 모델로 쓴
+엔진의 `policy`와 같습니다. 사람 모델이 없는 엔진은 `action` 필드 오류를, 잘못된
+프로필 목록은 `humanSLProfiles` 필드 오류를 받습니다. 오류 문구, 캐시 공유와
+한계는 [human_policy 액션 계약](analysis-human-policy.md)을 참조하세요.
+
 KataGo contains an engine that can be used to analyze large numbers of positions in parallel (entire games, or multiple games).
 When properly configured and used with modern GPUs that can handle large batch sizes, this engine can be much faster than using
 the GTP engine and `kata-analyze`, due to being able to take advantage of cross-position batching, and hopefully having a

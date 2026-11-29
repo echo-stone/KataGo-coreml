@@ -39,7 +39,63 @@ enum class AnalyzeRequestKind {
   FINAL_SCORE,
   ALIVE,
   SHOWBOARD,
+  HUMAN_POLICY,
 };
+
+// human_policy 요청 한 개에 담을 수 있는 최대 프로필 수다.
+static constexpr size_t HUMAN_POLICY_MAX_PROFILES = 64;
+
+// 목적: human_policy 평가의 신경망 입력 매개변수를 일반 분석의 루트 평가와 같게 만든다.
+//       Search::initNodeNNOutput(isRoot=true)와 Search::paramsForHumanEvaluator를 그대로 따른다.
+// 매개변수: params는 요청의 검색 설정, nextPla는 둘 차례, separateHumanEval은 별도 사람 평가기를 쓸 때 그 평가기
+//           (주 평가기를 쓰면 NULL)이다.
+// 반환값: 평가기에 넘길 MiscNNInputParams다. 대칭은 지정하지 않는다.
+static MiscNNInputParams makeHumanPolicyNNInputParams(
+  const SearchParams& params, Player nextPla, const NNEvaluator* separateHumanEval
+) {
+  MiscNNInputParams nnInputParams;
+  nnInputParams.drawEquivalentWinsForWhite = params.drawEquivalentWinsForWhite;
+  nnInputParams.conservativePassAndIsRoot = params.conservativePass;
+  nnInputParams.enablePassingHacks = params.enablePassingHacks;
+  nnInputParams.nnPolicyTemperature = params.nnPolicyTemperature;
+  nnInputParams.avoidMYTDaggerHack = params.avoidMYTDaggerHackPla == nextPla;
+  nnInputParams.policyOptimism = params.rootPolicyOptimism;
+  if(params.playoutDoublingAdvantage != 0) {
+    // 분석 검색은 루트 플레이어를 위한 검색이므로 지정이 없으면 둘 차례가 기준이다.
+    Player playoutDoublingAdvantagePla = params.playoutDoublingAdvantagePla == C_EMPTY ? nextPla : params.playoutDoublingAdvantagePla;
+    nnInputParams.playoutDoublingAdvantage = (
+      getOpp(nextPla) == playoutDoublingAdvantagePla ? -params.playoutDoublingAdvantage : params.playoutDoublingAdvantage
+    );
+  }
+  if(params.ignorePreRootHistory || params.ignoreAllHistory)
+    nnInputParams.maxHistory = 0;
+  if(separateHumanEval != NULL) {
+    nnInputParams.passAliveSuicideRulesOverride =
+      Search::resolveAlwaysComputePassAliveUnderSuicideRules(params, separateHumanEval) ? 1 : 0;
+    nnInputParams.excludeTerritoryAdjAtariOverride =
+      Search::resolveExcludeTerritoryAdjacentToAtari(params, separateHumanEval) ? 1 : 0;
+  }
+  return nnInputParams;
+}
+
+// 목적: 신경망 정책 출력을 일반 분석의 policy/humanPolicy와 같은 JSON 배열로 바꾼다.
+// 매개변수: nnOutput은 평가 결과, board는 평가한 국면이다.
+// 반환값: 왼쪽 위부터 행 우선 순서이고 마지막이 pass인 길이 x*y+1 배열이다. 둘 수 없는 자리는 -1이다.
+static json humanPolicyToJson(const NNOutput& nnOutput, const Board& board) {
+  static constexpr int OUTPUT_PRECISION = 8;
+  const int nnXLen = nnOutput.nnXLen;
+  const int nnYLen = nnOutput.nnYLen;
+  json policy = json::array();
+  for(int y = 0; y < board.y_size; y++) {
+    for(int x = 0; x < board.x_size; x++) {
+      int pos = NNPos::xyToPos(x, y, nnXLen);
+      policy.push_back(Global::roundDynamic(nnOutput.policyProbs[pos],OUTPUT_PRECISION));
+    }
+  }
+  int passPos = NNPos::locToPos(Board::PASS_LOC, board.x_size, nnXLen, nnYLen);
+  policy.push_back(Global::roundDynamic(nnOutput.policyProbs[passPos],OUTPUT_PRECISION));
+  return policy;
+}
 
 // 목적: GTP 종료 판정과 동일하게 검색의 인위적인 편향을 제거한다.
 // 매개변수: params는 요청에 적용할 원래 검색 설정이다.
@@ -215,6 +271,10 @@ struct AnalyzeRequest {
   vector<Loc> includeMovesWhite;
   std::map<int, vector<IncludeMoveEntry>> includeMovesPerTurn;
   bool includeAllMoves;
+
+  // human_policy 요청의 프로필 이름과 해석한 메타데이터다. 순서는 요청 순서다.
+  vector<string> humanSLProfileNames;
+  vector<SGFMetadata> humanSLProfiles;
 
   //Starts with STATUS_IN_QUEUE.
   //Thread that grabs it from queue it changes it to STATUS_POPPED
@@ -441,7 +501,8 @@ int MainCmds::analysis(const vector<string>& args) {
     "avoidMoves",
     "includeMoves",
     "includeAllMoves",
-    "includeMovesMinVisits"
+    "includeMovesMinVisits",
+    "humanSLProfiles"
   };
 
   ThreadSafeQueue<string*> toWriteQueue;
@@ -723,6 +784,67 @@ int MainCmds::analysis(const vector<string>& args) {
     return true;
   };
 
+  // 목적: 탐색 없이 요청 국면을 프로필마다 사람 모델로 한 번씩 평가해 human_policy 응답을 기록한다.
+  //       캐시에 없는 프로필 행은 evaluateMany로 함께 대기열에 넣어 한 배치에 모일 수 있게 한다.
+  // 매개변수: request는 국면, 검색 설정, 프로필 목록을 담은 human_policy 요청이다.
+  // 반환값: 응답을 기록하면 true, 종료 요청 등으로 기록하지 않았으면 false다.
+  auto reportHumanPolicy = [&pushToWrite,&nnEval,&humanEval](const AnalyzeRequest* request) {
+    testAssert(request->kind == AnalyzeRequestKind::HUMAN_POLICY);
+    if(request->status.load(std::memory_order_acquire) == AnalyzeRequest::STATUS_TERMINATED)
+      return false;
+
+    // 해석 단계와 같은 규칙으로 평가기를 고른다. 해석 단계에서 이미 거른 경우라 여기서 없으면 응답하지 않는다.
+    NNEvaluator* evaluator = NULL;
+    const NNEvaluator* separateHumanEval = NULL;
+    if(humanEval != NULL && humanEval->requiresSGFMetadata()) {
+      evaluator = humanEval;
+      separateHumanEval = humanEval;
+    }
+    else if(nnEval->requiresSGFMetadata())
+      evaluator = nnEval;
+    if(evaluator == NULL)
+      return false;
+
+    const size_t numProfiles = request->humanSLProfiles.size();
+    testAssert(numProfiles > 0 && numProfiles == request->humanSLProfileNames.size());
+    const MiscNNInputParams nnInputParams =
+      makeHumanPolicyNNInputParams(request->params,request->nextPla,separateHumanEval);
+
+    std::unique_ptr<NNResultBuf[]> resultBufs(new NNResultBuf[numProfiles]);
+    vector<NNResultBuf*> bufPtrs(numProfiles);
+    vector<const SGFMetadata*> sgfMetas(numProfiles);
+    for(size_t i = 0; i<numProfiles; i++) {
+      testAssert(request->humanSLProfiles[i].initialized);
+      bufPtrs[i] = &resultBufs[i];
+      sgfMetas[i] = &request->humanSLProfiles[i];
+    }
+    // 일반 분석의 루트 평가는 소유권을 포함해 캐시에 저장하므로 같은 값을 요청해 캐시 항목을 그대로 공유한다.
+    const bool skipCache = false;
+    const bool includeOwnerMap = true;
+    evaluator->evaluateMany(
+      request->board,request->hist,request->nextPla,sgfMetas,nnInputParams,bufPtrs,skipCache,includeOwnerMap
+    );
+
+    if(request->status.load(std::memory_order_acquire) == AnalyzeRequest::STATUS_TERMINATED)
+      return false;
+
+    json ret;
+    ret["id"] = request->id;
+    ret["action"] = "human_policy";
+    ret["turnNumber"] = request->turnNumber;
+    ret["isDuringSearch"] = false;
+    ret["nextPlayer"] = request->nextPla == P_BLACK ? "B" : "W";
+    ret["humanSLProfiles"] = request->humanSLProfileNames;
+    json policies = json::array();
+    for(size_t i = 0; i<numProfiles; i++) {
+      testAssert(resultBufs[i].hasResult && resultBufs[i].result != nullptr);
+      policies.push_back(humanPolicyToJson(*resultBufs[i].result,request->board));
+    }
+    ret["humanPolicies"] = policies;
+    pushToWrite(new string(ret.dump()));
+    return true;
+  };
+
   // Common eval cache for all analysis threads
   std::shared_ptr<EvalCacheTable> evalCache = nullptr;
   if(defaultParams.useEvalCache) {
@@ -730,7 +852,7 @@ int MainCmds::analysis(const vector<string>& args) {
   }
 
   auto analysisLoop = [
-    &logger,&toAnalyzeQueue,&reportAnalysis,&reportFinalScore,&reportStoneStatus,&reportNoAnalysis,&logSearchInfo,&nnEval,&openRequestsMutex,&openRequests
+    &logger,&toAnalyzeQueue,&reportAnalysis,&reportFinalScore,&reportStoneStatus,&reportHumanPolicy,&reportNoAnalysis,&logSearchInfo,&nnEval,&openRequestsMutex,&openRequests
   ](AsyncBot* bot, int threadIdx) {
     while(true) {
       std::pair<std::pair<int64_t,int64_t>,AnalyzeRequest*> analysisItem;
@@ -752,8 +874,13 @@ int MainCmds::analysis(const vector<string>& args) {
             reportNoAnalysis(request);
           }
           else {
-            const bool responseWritten = request->kind == AnalyzeRequestKind::FINAL_SCORE ?
-              reportFinalScore(request,bot) : reportStoneStatus(request,bot);
+            bool responseWritten;
+            if(request->kind == AnalyzeRequestKind::FINAL_SCORE)
+              responseWritten = reportFinalScore(request,bot);
+            else if(request->kind == AnalyzeRequestKind::HUMAN_POLICY)
+              responseWritten = reportHumanPolicy(request);
+            else
+              responseWritten = reportStoneStatus(request,bot);
             if(!responseWritten)
               reportNoAnalysis(request);
           }
@@ -1037,8 +1164,18 @@ int MainCmds::analysis(const vector<string>& args) {
         else if(action == "showboard") {
           requestKind = AnalyzeRequestKind::SHOWBOARD;
         }
+        else if(action == "human_policy") {
+          // 사람 모델이 없는 엔진에서는 프로필을 평가할 수 없으므로 해석 단계에서 거른다.
+          const bool hasMetadataModel =
+            (humanEval != NULL && humanEval->requiresSGFMetadata()) || nnEval->requiresSGFMetadata();
+          if(!hasMetadataModel) {
+            reportErrorForId(rbase.id, "action", "human_policy requires a human SL model that uses humanSLProfile (pass -human-model, or a main model that uses humanSLProfile)");
+            continue;
+          }
+          requestKind = AnalyzeRequestKind::HUMAN_POLICY;
+        }
         else {
-          reportError("'action' field must be 'query_version' or 'query_models' or 'clear_cache' or 'terminate' or 'terminate_all' or 'final_score' or 'alive' or 'showboard'");
+          reportError("'action' field must be 'query_version' or 'query_models' or 'clear_cache' or 'terminate' or 'terminate_all' or 'final_score' or 'alive' or 'showboard' or 'human_policy'");
         }
 
         if(requestKind == AnalyzeRequestKind::ANALYSIS)
@@ -1073,6 +1210,55 @@ int MainCmds::analysis(const vector<string>& args) {
       rbase.includeMovesWhite.clear();
       rbase.includeMovesPerTurn.clear();
       rbase.includeAllMoves = false;
+      rbase.humanSLProfileNames.clear();
+      rbase.humanSLProfiles.clear();
+
+      if(requestKind == AnalyzeRequestKind::HUMAN_POLICY) {
+        // 초기화되지 않은 프로필이 평가기까지 가면 프로세스가 종료되므로 여기서 모두 검증한다.
+        static const string profilesError =
+          "Must be an array of 1 to " + Global::uint64ToString(HUMAN_POLICY_MAX_PROFILES) + " humanSL profile name strings";
+        auto profilesIt = input.find("humanSLProfiles");
+        if(profilesIt == input.end() || !profilesIt->is_array() || profilesIt->size() < 1 || profilesIt->size() > HUMAN_POLICY_MAX_PROFILES) {
+          reportErrorForId(rbase.id, "humanSLProfiles", profilesError);
+          continue;
+        }
+        bool profilesOk = true;
+        std::set<string> seenProfiles;
+        for(const json& elt: *profilesIt) {
+          if(!elt.is_string()) {
+            reportErrorForId(rbase.id, "humanSLProfiles", profilesError);
+            profilesOk = false;
+            break;
+          }
+          const string name = elt.get<string>();
+          SGFMetadata meta;
+          try {
+            meta = SGFMetadata::getProfile(name);
+          }
+          catch(const StringError& e) {
+            reportErrorForId(rbase.id, "humanSLProfiles", e.what());
+            profilesOk = false;
+            break;
+          }
+          if(!meta.initialized) {
+            reportErrorForId(rbase.id, "humanSLProfiles", "Profile name must not be empty: \"" + name + "\"");
+            profilesOk = false;
+            break;
+          }
+          if(!seenProfiles.insert(name).second) {
+            reportErrorForId(rbase.id, "humanSLProfiles", "Duplicate humanSL profile: " + name);
+            profilesOk = false;
+            break;
+          }
+          rbase.humanSLProfileNames.push_back(name);
+          rbase.humanSLProfiles.push_back(meta);
+        }
+        if(!profilesOk)
+          continue;
+      }
+      else if(input.find("humanSLProfiles") != input.end()) {
+        reportWarningForId(rbase.id, "humanSLProfiles", "Only used by action human_policy, ignoring");
+      }
 
       auto parseInteger = [&rbase,&reportErrorForId](const json& dict, const char* field, int64_t& buf, int64_t min, int64_t max, const char* errorMessage) {
         try {
@@ -1772,6 +1958,8 @@ int MainCmds::analysis(const vector<string>& args) {
           newRequest->includeMovesBlack.clear();
           newRequest->includeMovesWhite.clear();
           newRequest->includeAllMoves = rbase.includeAllMoves;
+          newRequest->humanSLProfileNames = rbase.humanSLProfileNames;
+          newRequest->humanSLProfiles = rbase.humanSLProfiles;
           auto includeMovesIt = rbase.includeMovesPerTurn.find(turnNumber);
           if(includeMovesIt != rbase.includeMovesPerTurn.end()) {
             for(const IncludeMoveEntry& entry: includeMovesIt->second) {

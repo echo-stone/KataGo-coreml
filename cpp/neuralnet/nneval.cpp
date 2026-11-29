@@ -1104,7 +1104,7 @@ void NNEvaluator::evaluate(
   );
 }
 
-void NNEvaluator::evaluate(
+bool NNEvaluator::evaluateBegin(
   const Board& board,
   const BoardHistory& history,
   Player nextPlayer,
@@ -1112,8 +1112,14 @@ void NNEvaluator::evaluate(
   const MiscNNInputParams& nnInputParamsArg,
   NNResultBuf& buf,
   bool skipCache,
-  bool includeOwnerMap
+  bool includeOwnerMap,
+  PendingEval& pending
 ) {
+  // 아래 본문은 기존 evaluate의 앞부분을 그대로 두고, 지역 변수만 pending의 필드를 가리키게 한다.
+  MiscNNInputParams& nnInputParams = pending.nnInputParams;
+  Hash128& nnHash = pending.nnHash;
+  bool& hadResultWithoutOwnerMap = pending.hadResultWithoutOwnerMap;
+  shared_ptr<NNOutput>& resultWithoutOwnerMap = pending.resultWithoutOwnerMap;
   testAssert(!isKilled);
   buf.hasResult = false;
 
@@ -1129,11 +1135,11 @@ void NNEvaluator::evaluate(
   }
 
   // Avoid using policy optimism for humanSL
-  MiscNNInputParams nnInputParams = nnInputParamsArg;
+  nnInputParams = nnInputParamsArg;
   if(numInputMetaChannels > 0)
     nnInputParams.policyOptimism = 0.0;
 
-  Hash128 nnHash = NNInputs::getHash(board, history, nextPlayer, nnInputParams);
+  nnHash = NNInputs::getHash(board, history, nextPlayer, nnInputParams);
   if(numInputMetaChannels > 0) {
     if(sgfMeta == NULL)
       Global::fatalError("SGFMetadata is required for " + modelName + " but was not provided");
@@ -1142,14 +1148,14 @@ void NNEvaluator::evaluate(
     nnHash ^= sgfMeta->getHash(nextPlayer);
   }
 
-  bool hadResultWithoutOwnerMap = false;
-  shared_ptr<NNOutput> resultWithoutOwnerMap;
+  hadResultWithoutOwnerMap = false;
+  resultWithoutOwnerMap = nullptr;
   if(nnCacheTable != NULL && !skipCache && nnCacheTable->get(nnHash,buf.result)) {
     if(!(includeOwnerMap && buf.result->whiteOwnerMap == NULL))
     {
       m_numCacheHits.fetch_add(1, std::memory_order_relaxed);
       buf.hasResult = true;
-      return;
+      return true;
     }
     else {
       hadResultWithoutOwnerMap = true;
@@ -1168,6 +1174,22 @@ void NNEvaluator::evaluate(
 
   buf.symmetry = nnInputParams.symmetry;
   buf.policyOptimism = nnInputParams.policyOptimism;
+  return false;
+}
+
+void NNEvaluator::evaluate(
+  const Board& board,
+  const BoardHistory& history,
+  Player nextPlayer,
+  const SGFMetadata* sgfMeta,
+  const MiscNNInputParams& nnInputParamsArg,
+  NNResultBuf& buf,
+  bool skipCache,
+  bool includeOwnerMap
+) {
+  PendingEval pending;
+  if(evaluateBegin(board, history, nextPlayer, sgfMeta, nnInputParamsArg, buf, skipCache, includeOwnerMap, pending))
+    return;
 
   unique_lock<std::mutex> lock(bufferMutex);
   numOngoingEvals += 1;
@@ -1175,6 +1197,63 @@ void NNEvaluator::evaluate(
 
   bool suc = queryQueue.forcePush(&buf);
   testAssert(suc);
+
+  evaluateEnd(board, history, nextPlayer, buf, pending);
+}
+
+void NNEvaluator::evaluateMany(
+  const Board& board,
+  const BoardHistory& history,
+  Player nextPlayer,
+  const std::vector<const SGFMetadata*>& sgfMetas,
+  const MiscNNInputParams& nnInputParams,
+  std::vector<NNResultBuf*>& bufs,
+  bool skipCache,
+  bool includeOwnerMap
+) {
+  testAssert(sgfMetas.size() == bufs.size());
+  const size_t numRows = bufs.size();
+  // 모든 행의 앞 단계를 먼저 끝내야 대기열에 한 번에 넣을 수 있다.
+  std::vector<PendingEval> pendings(numRows);
+  std::vector<size_t> pushedRows;
+  std::vector<NNResultBuf*> toPush;
+  pushedRows.reserve(numRows);
+  toPush.reserve(numRows);
+  for(size_t i = 0; i<numRows; i++) {
+    testAssert(bufs[i] != NULL);
+    bool cached = evaluateBegin(board, history, nextPlayer, sgfMetas[i], nnInputParams, *bufs[i], skipCache, includeOwnerMap, pendings[i]);
+    if(!cached) {
+      pushedRows.push_back(i);
+      toPush.push_back(bufs[i]);
+    }
+  }
+  if(toPush.empty())
+    return;
+
+  unique_lock<std::mutex> lock(bufferMutex);
+  numOngoingEvals += (int)toPush.size();
+  lock.unlock();
+
+  // 잠금 한 번으로 넣어야 서버 스레드가 중간에 일부만 꺼내 가지 않는다.
+  bool suc = queryQueue.forcePushMany(toPush);
+  testAssert(suc);
+
+  for(size_t i: pushedRows)
+    evaluateEnd(board, history, nextPlayer, *bufs[i], pendings[i]);
+}
+
+void NNEvaluator::evaluateEnd(
+  const Board& board,
+  const BoardHistory& history,
+  Player nextPlayer,
+  NNResultBuf& buf,
+  const PendingEval& pending
+) {
+  // 아래 본문은 기존 evaluate의 뒷부분을 그대로 두고, 지역 변수만 pending의 필드를 가리키게 한다.
+  const MiscNNInputParams& nnInputParams = pending.nnInputParams;
+  const Hash128& nnHash = pending.nnHash;
+  const bool hadResultWithoutOwnerMap = pending.hadResultWithoutOwnerMap;
+  const shared_ptr<NNOutput>& resultWithoutOwnerMap = pending.resultWithoutOwnerMap;
 
   unique_lock<std::mutex> resultLock(buf.resultMutex);
   while(!buf.hasResult)

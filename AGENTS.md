@@ -49,6 +49,7 @@ MPSGraph GPU와 CoreML/ANE 경로를 함께 포함한다.
 - [Analysis Engine 프로토콜](docs/Analysis_Engine.md)
 - [Analysis Engine 돌 생사 문자열 계약](docs/analysis-stone-status.md) — 일반 분석·독립 생사·최종 점수 통합
 - [Analysis Engine 보드·생사·계가 v2 내부 계약](docs/analysis-board-score-v2.md)
+- [Analysis Engine human_policy 액션 계약](docs/analysis-human-policy.md) — 탐색 없는 다중 프로필 사람 모델 정책 조회
 - [showboard·5코드 개발 요청 fixture](docs/fixtures/showboard-colored-alive-requests.jsonl) — 기존 에코스톤 검증 원본과 분리
 - [간단한 기보를 이용한 기능 검증](docs/simple-sgf-feature-validation.md)
 - [에코스톤 문제 DB 사활 판정 검증](docs/echostone-life-judgment-validation.md)

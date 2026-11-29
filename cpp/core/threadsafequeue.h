@@ -133,6 +133,25 @@ class ThreadSafeContainer
     return forcePush(std::move(copy));
   }
 
+  // 목적: 여러 원소를 잠금 한 번으로 넣는다. 크기 제한을 넘을 수 있다. 원소는 elts에서 이동된다.
+  //       하나씩 넣으면 소비 스레드가 그 사이에 일부만 꺼내 갈 수 있으므로, 묶어서 처리할 원소에 쓴다.
+  // 매개변수: elts는 넣을 원소 목록이다. 호출 뒤 각 원소는 이동된 상태다.
+  // 반환값: 넣었으면 true, 대기열이 닫혔거나 읽기 전용이면 false다(빈 목록은 true).
+  inline bool forcePushMany(std::vector<T>& elts)
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    if(closed || readOnly)
+      return false;
+    if(elts.empty())
+      return true;
+    const bool wasEmpty = sizeUnsynchronized() == 0;
+    for(T& elt: elts)
+      pushUnsynchronized(std::move(elt));
+    if(wasEmpty)
+      notEmptyCondVar.notify_all();
+    return true;
+  }
+
   // Attempt to pop an element into buf without blocking.
   // Returns true if successful, returns false if the queue is closed or empty.
   inline bool tryPop(T& buf)

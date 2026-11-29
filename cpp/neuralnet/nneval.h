@@ -202,6 +202,23 @@ class NNEvaluator {
     bool skipCache,
     bool includeOwnerMap
   );
+  // 목적: 한 국면을 여러 SGFMetadata로 평가한다. 캐시에 없는 행은 잠금 한 번으로 대기열에 함께 넣어
+  //       신경망 서버가 같은 배치로 처리할 수 있게 한다. 행마다 결과는 evaluate와 같다.
+  // 매개변수: board/history/nextPlayer는 평가할 국면, sgfMetas는 행별 메타데이터(초기화된 값이어야 한다),
+  //           nnInputParams는 모든 행에 공통인 입력 매개변수, bufs는 sgfMetas와 길이가 같은 행별 결과 버퍼,
+  //           skipCache와 includeOwnerMap은 evaluate와 같은 의미다.
+  // 반환값: 없다. 행 i의 결과는 bufs[i]->result에 담긴다.
+  // 이 함수는 스레드 안전하다.
+  void evaluateMany(
+    const Board& board,
+    const BoardHistory& history,
+    Player nextPlayer,
+    const std::vector<const SGFMetadata*>& sgfMetas,
+    const MiscNNInputParams& nnInputParams,
+    std::vector<NNResultBuf*>& bufs,
+    bool skipCache,
+    bool includeOwnerMap
+  );
   std::shared_ptr<NNOutput>* averageMultipleSymmetries(
     const Board& board,
     const BoardHistory& history,
@@ -329,6 +346,40 @@ class NNEvaluator {
 
   // Queued up requests
   ThreadSafeQueue<NNResultBuf*> queryQueue;
+
+  // evaluate를 대기열 삽입 전후로 나눌 때 두 단계가 함께 쓰는 상태다.
+  struct PendingEval {
+    MiscNNInputParams nnInputParams;
+    Hash128 nnHash;
+    bool hadResultWithoutOwnerMap = false;
+    std::shared_ptr<NNOutput> resultWithoutOwnerMap;
+  };
+
+  // 목적: evaluate의 대기열 삽입 전 단계(해시 계산, 캐시 조회, 입력 버퍼 채우기)를 수행한다.
+  // 매개변수: evaluate와 같고, pending은 evaluateEnd에 넘길 상태를 받는다.
+  // 반환값: 캐시에서 결과를 찾아 buf가 완성되었으면 true, 신경망 평가가 필요하면 false다.
+  bool evaluateBegin(
+    const Board& board,
+    const BoardHistory& history,
+    Player nextPlayer,
+    const SGFMetadata* sgfMeta,
+    const MiscNNInputParams& nnInputParamsArg,
+    NNResultBuf& buf,
+    bool skipCache,
+    bool includeOwnerMap,
+    PendingEval& pending
+  );
+  // 목적: 대기열에 넣은 행의 결과를 기다린 뒤 후처리하고 캐시에 저장한다.
+  // 매개변수: board/history/nextPlayer는 evaluateBegin에 준 국면, buf는 대기열에 넣은 결과 버퍼,
+  //           pending은 evaluateBegin이 채운 상태다.
+  // 반환값: 없다. 결과는 buf.result에 담긴다.
+  void evaluateEnd(
+    const Board& board,
+    const BoardHistory& history,
+    Player nextPlayer,
+    NNResultBuf& buf,
+    const PendingEval& pending
+  );
 
   // Fill buf.row{Spatial,Global,Meta}Buf from a position. Shared by evaluate() and warmup.
   void fillRowBufs(
