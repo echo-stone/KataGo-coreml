@@ -319,6 +319,13 @@ SGFMetadata SGFMetadata::getProfile(const string& humanSLProfileName) {
       if(rankStr == "18k") return 27;
       if(rankStr == "19k") return 28;
       if(rankStr == "20k") return 29;
+      // 실험용: 학습 프로필 범위(20k) 밖의 급수. 입력 벡터의 급수 칸은 34개(RANK_LEN_PER_PLA)라
+      // 30~34칸을 채우는 값을 21k~25k로 받는다. 모델이 이 구간을 학습했는지는 검증되지 않았다.
+      if(rankStr == "21k") return 30;
+      if(rankStr == "22k") return 31;
+      if(rankStr == "23k") return 32;
+      if(rankStr == "24k") return 33;
+      if(rankStr == "25k") return 34;
       return -1;
     };
 
